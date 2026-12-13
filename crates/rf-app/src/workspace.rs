@@ -8830,6 +8830,16 @@ impl Render for Workspace {
                 });
             }))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                // Ctrl+W closes what the user is looking at: the DirectLook preview over this window
+                // first, the tab after it (issue 2292: the preview opens without the keyboard focus,
+                // so the key came here and closed the tab behind it).
+                let preview_open = crate::folder_view::QUICK_LOOK_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+                if rf_core::lookkeys::ctrl_w_closes(preview_open) == rf_core::lookkeys::Closes::Preview {
+                    crate::look::ipc::send(crate::look::ipc::Msg::Close, false);
+                    *LOOK_FOLLOWED.lock().unwrap() = None;
+                    this.close_quick_look(cx);
+                    return;
+                }
                 let i = this.active;
                 this.close_tab(i, window, cx)
             }))

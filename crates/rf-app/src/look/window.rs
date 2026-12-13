@@ -716,6 +716,9 @@ impl Render for LookWindow {
                                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                             }
                         }
+                    } else if k == "w" && m.control && !m.alt && !m.shift && !m.platform {
+                        // Ctrl+W closes the preview, as it closes what a browser shows (issue 2292)
+                        window.remove_window();
                     }
                     return;
                 }

@@ -7,6 +7,7 @@ pub mod filediff;
 pub mod format;
 pub mod history;
 pub mod hotkey;
+pub mod lookkeys;
 pub mod media_duration;
 pub mod tr;
 pub mod namefilter;
