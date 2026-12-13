@@ -1081,6 +1081,12 @@ fn new_tab_start(current_folder: bool, front: Option<Location>) -> Location {
     front.filter(|loc| current_folder && !one_tab_per_window(loc)).unwrap_or(Location::Home)
 }
 
+/// Whether a tab opened with Ctrl+T, the "+" button or the tab menu comes to the front: "Always switch to the newly opened tab"
+/// says so, or the new tab's address bar was asked for (`new_tab_address`), which cannot be typed in from behind.
+fn new_tab_comes_forward(focus_new_tab: bool, new_tab_address: bool) -> bool {
+    focus_new_tab || new_tab_address
+}
+
 /// The tabs (their places in `keys`, ascending) that show what an earlier one shows: the same place in each pane. Of each such group
 /// the tab in front (`active`) stays, else the first.
 fn duplicate_tabs<K: PartialEq>(keys: &[K], active: usize) -> Vec<usize> {
@@ -1110,7 +1116,7 @@ mod duplicate_tab_tests {
 
 #[cfg(test)]
 mod new_tab_tests {
-    use super::new_tab_start;
+    use super::{new_tab_comes_forward, new_tab_start};
     use rf_core::Location;
     use std::path::PathBuf;
 
@@ -1128,6 +1134,17 @@ mod new_tab_tests {
         assert_eq!(new_tab_start(true, Some(Location::Settings)), Location::Home);
         assert_eq!(new_tab_start(true, Some(Location::RecycleBin)), Location::Home);
         assert_eq!(new_tab_start(true, Some(Location::Downloads)), Location::Home);
+    }
+
+    #[test]
+    fn a_new_tab_comes_to_the_front_only_when_asked() {
+        // the default: the tab opens behind and the folder one was in stays in front (issue 2256)
+        assert!(!new_tab_comes_forward(false, false));
+        // "Always switch to the newly opened tab"
+        assert!(new_tab_comes_forward(true, false));
+        // the address bar of the new tab is asked for, so the tab has to be shown to type in it
+        assert!(new_tab_comes_forward(false, true));
+        assert!(new_tab_comes_forward(true, true));
     }
 }
 
@@ -2232,10 +2249,15 @@ impl Workspace {
             .filter(|p| p.is_dir());
         let front = self.tabs.get(self.active).map(|t| t.view().read(cx).location().clone());
         let start = own.map(Location::Path).unwrap_or_else(|| new_tab_start(current, front));
+        let (address, focus) = (s.new_tab_address, s.focus_new_tab);
+        let keep = self.active;
         self.open_tab(start, window, cx);
-        if cx.global::<crate::settings::Settings>().new_tab_address {
+        if address {
             // (on the next frame: the new tab's address bar is not drawn yet, and a focus target outside the frame is dropped)
             cx.on_next_frame(window, |this, window, cx| this.begin_address_edit(window, cx));
+        } else if !new_tab_comes_forward(focus, address) {
+            // issue 2256: with "Always switch to the newly opened tab" off the tab opens behind, as one opened from the list does
+            self.activate(keep, window, cx);
         }
     }
 
