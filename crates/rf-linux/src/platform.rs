@@ -2057,7 +2057,49 @@ pub mod recycle {
     pub fn list_keys_only() -> anyhow::Result<Vec<String>> { Ok(Vec::new()) }
     pub fn list() -> anyhow::Result<Vec<RecycleItem>> { Ok(Vec::new()) }
     pub fn restore(_items: &[RecycleItem]) -> anyhow::Result<()> { Ok(()) }
-    pub fn restore_moved(_pairs: &[(PathBuf, PathBuf)], _cancel: &dyn Fn() -> bool) -> Restored { Restored::default() }
+    /// Puts items the app moved to the trash back where they came from: `pairs` are
+    /// (original path, path in the trash), as the delete recorded them, and the
+    /// `.trashinfo` record beside an item goes with it. Checked between items, `cancel`
+    /// stops it.
+    pub fn restore_moved(pairs: &[(PathBuf, PathBuf)], cancel: &dyn Fn() -> bool) -> Restored {
+        let mut out = Restored::default();
+        for (orig, bin) in pairs {
+            if cancel() {
+                break;
+            }
+            if std::fs::symlink_metadata(bin).is_err() {
+                out.gone += 1;
+                continue;
+            }
+            if std::fs::symlink_metadata(orig).is_ok() {
+                out.taken.push((orig.clone(), bin.clone()));
+                continue;
+            }
+            if let Some(dir) = orig.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            match std::fs::rename(bin, orig) {
+                Ok(()) => {
+                    out.done += 1;
+                    if let Some(info) = trash_info_of(bin) {
+                        let _ = std::fs::remove_file(info);
+                    }
+                }
+                Err(e) => {
+                    log::warn!("restore {}: {e}", orig.display());
+                    out.taken.push((orig.clone(), bin.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// The `.trashinfo` record of an item at `<trash>/files/<name>`.
+    fn trash_info_of(bin: &Path) -> Option<PathBuf> {
+        let name = bin.file_name()?;
+        let root = bin.parent()?.parent()?;
+        Some(root.join("info").join(format!("{}.trashinfo", name.to_string_lossy())))
+    }
     pub fn cut(_items: &[RecycleItem]) -> anyhow::Result<()> { Ok(()) }
     pub fn in_bin(_path: &Path) -> bool { false }
     pub fn delete_by_keys(_keys: &[String]) -> anyhow::Result<()> { Ok(()) }

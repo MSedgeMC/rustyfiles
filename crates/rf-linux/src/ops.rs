@@ -406,12 +406,46 @@ pub fn delete_permanent(paths: &[PathBuf], tracker: &Tracker) -> anyhow::Result<
     Ok(true)
 }
 
+/// Moves `paths` to the freedesktop trash `trash`, one at a time: the progress is counted from what
+/// the walk finds, and each (original, trashed) pair is kept for the undo.
+fn trash_paths(paths: &[PathBuf], trash: &rf_core::freedesktop_trash::Trash, tracker: &Tracker) -> anyhow::Result<bool> {
+    let mut totals = Totals::default();
+    for p in paths {
+        measure(p, &mut totals);
+    }
+    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, errors: Vec::new() };
+    tracker.bytes.set(0, totals.bytes);
+    (tracker.on_progress)(0, totals.items.max(1), None);
+    for p in paths {
+        if run.cancelled() {
+            return Ok(false);
+        }
+        let mut t = Totals::default();
+        measure(p, &mut t);
+        match trash.trash(std::slice::from_ref(p)).into_iter().next() {
+            Some((_, Ok(dest))) => {
+                run.add_bytes(t.bytes);
+                run.done_items = run.done_items.saturating_add(t.items.saturating_sub(1));
+                run.step(p);
+                tracker.results.lock().unwrap().push((p.clone(), dest));
+            }
+            Some((_, Err(e))) => run.fail(p, &e),
+            None => {}
+        }
+    }
+    if !run.errors.is_empty() {
+        anyhow::bail!("{} item(s) could not be moved to the bin:\n{}", run.errors.len(), run.errors.join("\n"));
+    }
+    Ok(true)
+}
+
 pub fn delete_tracked(paths: &[PathBuf], permanent: bool, tracker: &Tracker) -> anyhow::Result<bool> {
     if permanent {
         return delete_permanent(paths, tracker);
     }
-    // (the freedesktop trash comes with its own change, on top of the trash spec of rf-core)
-    anyhow::bail!("moving to the trash is not implemented on Linux yet")
+    // the freedesktop trash of rf-core: the bin on Linux, since there is no shell engine here
+    let trash = rf_core::freedesktop_trash::Trash::from_env().ok_or_else(|| anyhow::anyhow!("no home folder to find the bin in"))?;
+    trash_paths(paths, &trash, tracker)
 }
 
 #[cfg(test)]
@@ -538,6 +572,41 @@ mod tests {
         assert_eq!(std::fs::read(d.join("out/report.txt")).unwrap(), b"first");
         assert_eq!(std::fs::read(d.join("out/report (2).txt")).unwrap(), b"second");
         assert!(!d.join("a/report.txt").exists() && !d.join("b/report.txt").exists(), "both sources moved");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Issue 1362 (the Linux port): deleting to the bin was a stub that failed, so a file
+    /// could only be deleted for good. It goes to the freedesktop trash now, and the pair
+    /// the delete records puts it back on undo.
+    #[test]
+    fn a_file_deleted_to_the_bin_goes_to_the_trash_and_comes_back() {
+        static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let d = scratch("bin");
+        let file = d.join("note.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let data = d.join("data");
+        let old = std::env::var_os("XDG_DATA_HOME");
+        // SAFETY: the lock above keeps this test the only one reading or writing the
+        // variable in this process, and it is put back right after the call.
+        unsafe { std::env::set_var("XDG_DATA_HOME", &data) };
+        let t = tracker();
+        let r = delete_tracked(&[file.clone()], false, &t);
+        match old {
+            Some(v) => unsafe { std::env::set_var("XDG_DATA_HOME", v) },
+            None => unsafe { std::env::remove_var("XDG_DATA_HOME") },
+        }
+        assert!(r.unwrap(), "the delete runs");
+        assert!(!file.exists(), "the file left its folder");
+        let pairs = t.results.lock().unwrap().clone();
+        assert_eq!(pairs.len(), 1);
+        let (orig, bin) = &pairs[0];
+        assert_eq!(orig, &file);
+        assert_eq!(std::fs::read(bin).unwrap(), b"hello", "it waits in the bin");
+        let restored = crate::platform::recycle::restore_moved(&pairs, &|| false);
+        assert_eq!(restored.done, 1);
+        assert_eq!(std::fs::read(&file).unwrap(), b"hello", "and the undo puts it back");
+        assert!(!bin.exists(), "its record in the bin goes with it");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
