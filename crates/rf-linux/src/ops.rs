@@ -101,6 +101,47 @@ fn exists(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok()
 }
 
+/// The order the plan runs in: an entry that writes over another entry's source waits for it,
+/// or the second file is only a copy of the first and the progress stops short of its total
+/// (issue 2536, the copy into a folder that holds one of the sources). A ring of such entries
+/// is broken by setting one source aside under a free name, which the plan then reads.
+fn plan_order(plan: &mut [(PathBuf, PathBuf)], dest_dir: &Path, taken: &[PathBuf]) -> anyhow::Result<Vec<usize>> {
+    let sources: std::collections::HashSet<&Path> = plan.iter().map(|(s, _)| s.as_path()).collect();
+    if !plan.iter().any(|(_, d)| sources.contains(d.as_path())) {
+        // nothing writes over a source: the plan runs as it is
+        return Ok((0..plan.len()).collect());
+    }
+    let mut order = Vec::with_capacity(plan.len());
+    let mut done = vec![false; plan.len()];
+    while order.len() < plan.len() {
+        let mut sources: std::collections::HashMap<&Path, usize> = std::collections::HashMap::new();
+        for (k, (s, _)) in plan.iter().enumerate() {
+            if !done[k] {
+                sources.entry(s.as_path()).or_insert(k);
+            }
+        }
+        let blocked = |j: usize| sources.get(plan[j].1.as_path()).copied().filter(|&k| k != j);
+        let ready = (0..plan.len()).find(|&k| !done[k] && blocked(k).is_none_or(|j| done[j]));
+        let k = match ready {
+            Some(k) => k,
+            None => {
+                // a ring: every source left is another entry's destination. Set one aside.
+                let k = (0..plan.len()).find(|&k| !done[k]).expect("one is left");
+                let src = plan[k].0.clone();
+                let parent = src.parent().unwrap_or(dest_dir).to_path_buf();
+                let name = src.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let aside = free_name(&parent, &name, src.is_dir(), taken);
+                std::fs::rename(&src, &aside)?;
+                plan[k].0 = aside;
+                continue;
+            }
+        };
+        done[k] = true;
+        order.push(k);
+    }
+    Ok(order)
+}
+
 /// Copies one file's bytes, permissions and times; a link as a link.
 fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<bool> {
     let md = std::fs::symlink_metadata(src)?;
@@ -306,7 +347,8 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
     tracker.bytes.set(0, totals.bytes);
     (tracker.on_progress)(0, totals.items.max(1), None);
 
-    for (src, dst) in &plan {
+    for k in plan_order(&mut plan, dest_dir, &taken)? {
+        let (src, dst) = (&plan[k].0, &plan[k].1);
         if run.cancelled() {
             return Ok(false);
         }
@@ -583,6 +625,27 @@ mod tests {
         assert_eq!(std::fs::read(d.join("out/report.txt")).unwrap(), b"first");
         assert_eq!(std::fs::read(d.join("out/report (2).txt")).unwrap(), b"second");
         assert!(!d.join("a/report.txt").exists() && !d.join("b/report.txt").exists(), "both sources moved");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Issue 2536, the copy side: a destination that is also one of the sources was written
+    /// over before that source was read, so both files got the first one's content and the
+    /// progress stopped short of its total.
+    #[test]
+    fn copying_onto_a_name_that_is_also_a_source_keeps_the_original() {
+        let d = scratch("copy-over-source");
+        for sub in ["a", "b"] {
+            std::fs::create_dir(d.join(sub)).unwrap();
+        }
+        std::fs::write(d.join("a/report.txt"), b"first").unwrap();
+        std::fs::write(d.join("b/report.txt"), b"second").unwrap();
+        let t = Tracker::new(Box::new(|_, _, _| {}), Arc::new(Default::default()));
+        let bytes = t.bytes.clone();
+        let sources = [d.join("a/report.txt"), d.join("b/report.txt")];
+        assert!(transfer(Transfer::Copy, &sources, &d.join("b"), &t).unwrap());
+        assert_eq!(std::fs::read(d.join("b/report.txt")).unwrap(), b"first");
+        assert_eq!(std::fs::read(d.join("b/report (2).txt")).unwrap(), b"second", "the second file kept its own bytes");
+        assert_eq!(bytes.get(), (11, 11), "the progress reaches its total");
         let _ = std::fs::remove_dir_all(&d);
     }
 
